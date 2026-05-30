@@ -26,15 +26,9 @@ DEFAULT_LINES_PER_CHUNK = 20
 DEFAULT_TIMEOUT_SEC = 180
 DEFAULT_MAX_RETRIES = 3
 DEFAULT_THINKING_LEVEL = "high"
+DEFAULT_WORKER_COUNT = 50
 
-DEFAULT_SYSTEM_INSTRUCTION = """You are a professional subtitle translation engine.
-Translate every provided subtitle line into natural Vietnamese.
-Keep the exact numeric index at the start of each output line.
-Return only lines in this format:
-1: translated text
-2: translated text
-Do not explain, greet, add notes, add markdown, merge indexes, or output timecodes.
-"""
+DEFAULT_SYSTEM_INSTRUCTION = ""
 
 INDEXED_LINE_RE = re.compile(r"^\s*(\d{1,6})\s*[:\t]\s*(.+?)\s*$", re.MULTILINE)
 TIME_RANGE_RE = re.compile(
@@ -215,7 +209,7 @@ def build_chunk_prompt(lines: List[SubtitleLine], is_retry: bool = False) -> str
 
 
 def build_live_system_instruction(base_instruction: str, chunk_prompt: str = "") -> str:
-    base = (base_instruction or DEFAULT_SYSTEM_INSTRUCTION).strip() or DEFAULT_SYSTEM_INSTRUCTION.strip()
+    base = (base_instruction or DEFAULT_SYSTEM_INSTRUCTION).strip()
     return (
         f"{base}\n\n"
         "When the user sends subtitle lines in clientContent, translate those lines only. "
@@ -364,7 +358,9 @@ def normalize_request(payload: Dict[str, Any], handler: BaseHTTPRequestHandler) 
 
     system_instruction = first_string(payload, "system_instruction", "systemInstruction")
     if not system_instruction:
-        system_instruction = system_from_messages or DEFAULT_SYSTEM_INSTRUCTION
+        system_instruction = system_from_messages
+    if not system_instruction:
+        raise ValueError("system_instruction is required.")
 
     api_key = first_string(payload, "api_key", "apiKey", "gemini_api_key", "geminiApiKey")
     if not api_key:
@@ -381,6 +377,7 @@ def normalize_request(payload: Dict[str, Any], handler: BaseHTTPRequestHandler) 
     )
     timeout_sec = first_int(payload, DEFAULT_TIMEOUT_SEC, "timeout_sec", "timeoutSec", "timeout")
     max_retries = first_int(payload, DEFAULT_MAX_RETRIES, "max_retries", "maxRetries")
+    worker_count = first_int(payload, DEFAULT_WORKER_COUNT, "worker_count", "workerCount", "workers")
 
     lines = extract_lines(payload, content)
     return {
@@ -393,6 +390,7 @@ def normalize_request(payload: Dict[str, Any], handler: BaseHTTPRequestHandler) 
         "lines_per_chunk": max(1, min(200, lines_per_chunk)),
         "timeout_sec": max(15, min(900, timeout_sec)),
         "max_retries": max(0, min(10, max_retries)),
+        "worker_count": max(1, min(32, worker_count)),
     }
 
 
@@ -549,30 +547,95 @@ async def translate_request(normalized: Dict[str, Any]) -> Dict[str, Any]:
     translations: Dict[int, str] = {}
     raw_outputs: List[str] = []
     chunks = split_chunks(lines, normalized["lines_per_chunk"])
-    ws = await translator.connect(build_live_system_instruction(normalized["system_instruction"]))
-    try:
-        for chunk in chunks:
-            parsed, raw = await translator.translate_chunk(
-                ws=ws,
-                lines=chunk,
-                max_retries=normalized["max_retries"],
-            )
-            translations.update(parsed)
-            raw_outputs.append(raw)
-    finally:
+    queue: asyncio.Queue[List[SubtitleLine]] = asyncio.Queue()
+    for chunk in chunks:
+        await queue.put(chunk)
+
+    system_instruction = build_live_system_instruction(normalized["system_instruction"])
+    worker_count = min(normalized["worker_count"], len(chunks))
+    lock = asyncio.Lock()
+    errors: List[str] = []
+
+    async def reconnect(old_ws=None):
+        if old_ws is not None:
+            try:
+                await old_ws.close()
+            except Exception:
+                pass
+        return await translator.connect(system_instruction)
+
+    async def worker_loop() -> None:
+        ws = None
         try:
-            await ws.close()
-        except Exception:
-            pass
+            ws = await translator.connect(system_instruction)
+            while True:
+                try:
+                    chunk = queue.get_nowait()
+                except asyncio.QueueEmpty:
+                    break
+
+                expected = [line.index for line in chunk]
+                collected: Dict[int, str] = {}
+                raw_history: List[str] = []
+                remaining = list(chunk)
+                last_error = ""
+
+                try:
+                    for attempt in range(normalized["max_retries"] + 1):
+                        prompt = build_chunk_prompt(remaining, is_retry=attempt > 0)
+                        try:
+                            parsed, raw = await translator.translate_once(
+                                ws,
+                                prompt,
+                                [line.index for line in remaining],
+                            )
+                            raw_history.append(raw)
+                            collected.update(parsed)
+                            missing = [line for line in chunk if not collected.get(line.index)]
+                            if not missing:
+                                break
+
+                            last_error = f"missing {len(missing)}/{len(chunk)} lines"
+                            remaining = missing
+                            if attempt < normalized["max_retries"]:
+                                ws = await reconnect(ws)
+                                await asyncio.sleep(0.2)
+                        except Exception as exc:
+                            last_error = str(exc) or repr(exc)
+                            if attempt < normalized["max_retries"]:
+                                ws = await reconnect(ws)
+                                await asyncio.sleep(0.5)
+                            else:
+                                break
+
+                    async with lock:
+                        if collected:
+                            translations.update({index: collected[index] for index in expected if collected.get(index)})
+                        if raw_history:
+                            raw_outputs.append("\n".join(raw_history))
+                        if len(collected) < len(expected):
+                            errors.append(last_error or f"missing {len(expected) - len(collected)}/{len(expected)} lines")
+                finally:
+                    queue.task_done()
+        finally:
+            if ws is not None:
+                try:
+                    await ws.close()
+                except Exception:
+                    pass
+
+    await asyncio.gather(*(worker_loop() for _ in range(worker_count)))
 
     ordered = {line.index: translations[line.index] for line in lines if translations.get(line.index)}
     if not ordered:
-        raise RuntimeError("Gemini Live returned no parseable translation.")
+        detail = "; ".join(errors[-3:]) if errors else "no worker output"
+        raise RuntimeError(f"Gemini Live returned no parseable translation: {detail}")
 
     return {
         "model": normalized["model"],
         "lines_per_chunk": normalized["lines_per_chunk"],
         "thinking_config": normalized["thinking_config"],
+        "worker_count": worker_count,
         "translated_count": len(ordered),
         "total_lines": len(lines),
         "translations": ordered,
