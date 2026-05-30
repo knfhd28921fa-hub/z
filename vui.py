@@ -214,9 +214,13 @@ def build_chunk_prompt(lines: List[SubtitleLine], is_retry: bool = False) -> str
     )
 
 
-def build_live_system_instruction(base_instruction: str, chunk_prompt: str) -> str:
+def build_live_system_instruction(base_instruction: str, chunk_prompt: str = "") -> str:
     base = (base_instruction or DEFAULT_SYSTEM_INSTRUCTION).strip() or DEFAULT_SYSTEM_INSTRUCTION.strip()
-    return f"{base}\n\nGEMINI LIVE TRANSLATION PAYLOAD:\n{chunk_prompt}".strip()
+    return (
+        f"{base}\n\n"
+        "When the user sends subtitle lines in clientContent, translate those lines only. "
+        "Return only indexed translation lines and keep every input index."
+    ).strip()
 
 
 def split_chunks(lines: List[SubtitleLine], chunk_size: int) -> List[List[SubtitleLine]]:
@@ -464,52 +468,39 @@ class GeminiLiveTranslator:
                 pass
             raise
 
-    async def translate_once(self, system_instruction: str, expected_indexes: List[int]) -> Tuple[Dict[int, str], str]:
-        ws = await self.connect(system_instruction)
-        try:
-            trigger = {
-                "clientContent": {
-                    "turns": [
-                        {
-                            "role": "user",
-                            "parts": [
-                                {
-                                    "text": (
-                                        "Start translation now. Use only the subtitle lines included "
-                                        "in the system instruction. Return only indexed translation lines."
-                                    )
-                                }
-                            ],
-                        }
-                    ],
-                    "turnComplete": True,
-                }
+    async def translate_once(self, ws, prompt: str, expected_indexes: List[int]) -> Tuple[Dict[int, str], str]:
+        payload = {
+            "clientContent": {
+                "turns": [
+                    {
+                        "role": "user",
+                        "parts": [{"text": prompt}],
+                    }
+                ],
+                "turnComplete": True,
             }
-            await ws.send(json.dumps(trigger, ensure_ascii=False))
-            raw_parts: List[str] = []
-            while True:
-                try:
-                    msg = await asyncio.wait_for(ws.recv(), timeout=self.timeout_sec)
-                except asyncio.TimeoutError:
-                    raise RuntimeError("Gemini Live response timed out.")
-                piece, complete, err = extract_text_from_server_message(msg)
-                if err:
-                    raise RuntimeError(err)
-                if piece:
-                    raw_parts.append(piece)
-                if complete:
-                    break
-            raw = "".join(raw_parts).strip()
-            return parse_indexed_translations(raw, expected_indexes), raw
-        finally:
+        }
+        await ws.send(json.dumps(payload, ensure_ascii=False))
+
+        raw_parts: List[str] = []
+        while True:
             try:
-                await ws.close()
-            except Exception:
-                pass
+                msg = await asyncio.wait_for(ws.recv(), timeout=self.timeout_sec)
+            except asyncio.TimeoutError:
+                raise RuntimeError("Gemini Live response timed out.")
+            piece, complete, err = extract_text_from_server_message(msg)
+            if err:
+                raise RuntimeError(err)
+            if piece:
+                raw_parts.append(piece)
+            if complete:
+                break
+        raw = "".join(raw_parts).strip()
+        return parse_indexed_translations(raw, expected_indexes), raw
 
     async def translate_chunk(
         self,
-        base_system_instruction: str,
+        ws,
         lines: List[SubtitleLine],
         max_retries: int,
     ) -> Tuple[Dict[int, str], str]:
@@ -521,10 +512,10 @@ class GeminiLiveTranslator:
 
         for attempt in range(max_retries + 1):
             prompt = build_chunk_prompt(remaining, is_retry=attempt > 0)
-            live_system_instruction = build_live_system_instruction(base_system_instruction, prompt)
             try:
                 parsed, raw = await self.translate_once(
-                    live_system_instruction,
+                    ws,
+                    prompt,
                     [line.index for line in remaining],
                 )
                 raw_history.append(raw)
@@ -558,14 +549,21 @@ async def translate_request(normalized: Dict[str, Any]) -> Dict[str, Any]:
     translations: Dict[int, str] = {}
     raw_outputs: List[str] = []
     chunks = split_chunks(lines, normalized["lines_per_chunk"])
-    for chunk in chunks:
-        parsed, raw = await translator.translate_chunk(
-            base_system_instruction=normalized["system_instruction"],
-            lines=chunk,
-            max_retries=normalized["max_retries"],
-        )
-        translations.update(parsed)
-        raw_outputs.append(raw)
+    ws = await translator.connect(build_live_system_instruction(normalized["system_instruction"]))
+    try:
+        for chunk in chunks:
+            parsed, raw = await translator.translate_chunk(
+                ws=ws,
+                lines=chunk,
+                max_retries=normalized["max_retries"],
+            )
+            translations.update(parsed)
+            raw_outputs.append(raw)
+    finally:
+        try:
+            await ws.close()
+        except Exception:
+            pass
 
     ordered = {line.index: translations[line.index] for line in lines if translations.get(line.index)}
     if not ordered:
@@ -654,10 +652,19 @@ class GeminiLiveHttpHandler(BaseHTTPRequestHandler):
 
             self.send_json(404, {"ok": False, "error": "not_found"})
         except Exception as exc:
-            status = 400 if isinstance(exc, ValueError) else 500
+            error_text = str(exc) or repr(exc)
+            lower_error = error_text.lower()
+            if isinstance(exc, ValueError):
+                status = 400
+            elif "resource has been exhausted" in lower_error or "quota" in lower_error or "429" in lower_error:
+                status = 429
+            elif "timed out" in lower_error or "timeout" in lower_error:
+                status = 504
+            else:
+                status = 500
             self.send_json(status, {
                 "ok": False,
-                "error": str(exc) or repr(exc),
+                "error": error_text,
                 "trace": traceback.format_exc(limit=8),
             })
 
